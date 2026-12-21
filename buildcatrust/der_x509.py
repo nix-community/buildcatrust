@@ -6,6 +6,7 @@ import base64
 import dataclasses
 import io
 import re
+import string
 import textwrap
 from typing import Protocol, TextIO
 
@@ -389,9 +390,56 @@ def parse_trusted_certificate(pb: PEMBlock) -> tuple[bytes, OpenSSLCertAux, byte
     return cert_bytes, cert_aux, trailing
 
 
+# ASN.1 string tags that OpenSSL's x509_name_canon (ASN1_MASK_CANON)
+# converts to UTF-8 and canonicalizes, mapped to their Python codecs.
+_OPENSSL_CANON_STRING_TAGS: dict[int, str] = {
+    0x0C: "utf-8",  # UTF8String
+    0x13: "latin-1",  # PrintableString
+    0x14: "latin-1",  # TeletexString / T61String
+    0x16: "latin-1",  # IA5String
+    0x1A: "latin-1",  # VisibleString
+    0x1C: "utf-32-be",  # UniversalString
+    0x1E: "utf-16-be",  # BMPString
+}
+
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+_ASCII_WS_RE = re.compile(r"[ \t\n\r\x0b\x0c]+")
+
+
+@dataclasses.dataclass(frozen=True)
+class AttributeValue:
+    tag: int
+    value: bytes
+    der: bytes
+
+    def as_str(self) -> str:
+        codec = _OPENSSL_CANON_STRING_TAGS.get(self.tag)
+        if codec is not None:
+            return self.value.decode(codec)
+        # RFC 4514 hexstring representation for non-string ASN.1 values
+        return f"#{self.der.hex()}"
+
+    def as_openssl_canon_der(self) -> bytes:
+        codec = _OPENSSL_CANON_STRING_TAGS.get(self.tag)
+        if codec is None:
+            return self.der
+
+        value = self.value.decode(codec)
+        # Collapse leading/trailing/multiple ASCII whitespace and lowercase
+        # ASCII A-Z only, matching OpenSSL's asn1_string_canon.
+        value = _ASCII_WS_RE.sub(" ", value.strip(" \t\n\r\x0b\x0c"))
+        value = value.translate(_ASCII_LOWER)
+        value_enc = value.encode("utf-8")
+
+        out = bytearray(b"\x0c")  # ASN.1 UTF8String
+        out.extend(_encode_len(len(value_enc)))
+        out.extend(value_enc)
+        return bytes(out)
+
+
 @dataclasses.dataclass(frozen=True)
 class DistinguishedName:
-    bits: list[list[tuple[ObjectID, str]]]
+    bits: list[list[tuple[ObjectID, AttributeValue]]]
     der: bytes
 
     @classmethod
@@ -406,6 +454,7 @@ class DistinguishedName:
             assert b[0] == 0x31
             set_len, _, set_b = _decode_len(b[1:])
             set_b, b = set_b[:set_len], set_b[set_len:]
+            assert set_b, "RDN SET must not be empty"
 
             set_bits = []
             while set_b:
@@ -414,11 +463,17 @@ class DistinguishedName:
                 seq_b, set_b = seq_b[:seq_len], seq_b[seq_len:]
 
                 seq_oid, seq_b = ObjectID.from_der(seq_b)
-                assert seq_b[0] in (0x13, 0x14, 0x0C, 0x16)
-                part_len, _, seq_b = _decode_len(seq_b[1:])
-                part_b, seq_b = seq_b[:seq_len], seq_b[seq_len:]
+                tag = seq_b[0]
+                part_len, part_len_b, seq_b = _decode_len(seq_b[1:])
+                part_b, seq_b = seq_b[:part_len], seq_b[part_len:]
+                assert len(part_b) == part_len, "DN attribute value truncated"
                 assert seq_b == b"", "DN seq contained >2 parts"
-                set_bits.append((seq_oid, part_b.decode("utf-8")))
+                attr_val = AttributeValue(
+                    tag=tag,
+                    value=part_b,
+                    der=bytes([tag]) + part_len_b + part_b,
+                )
+                set_bits.append((seq_oid, attr_val))
             bits.append(set_bits)
         return cls(bits=bits, der=original_der), rem
 
@@ -429,10 +484,11 @@ class DistinguishedName:
         # Ref:
         # https://github.com/openssl/openssl/blob/925118e8c3b1041ce7f9840c2d67e7f878123e6b/crypto/x509/x_name.c#L299-L310
         #
-        # 1. All strings:
-        #    a. Are UTF-8
-        #    b. Have leading/trailing/multiple spaces collapsed
-        #    c. Are converted to lower case
+        # 1. All canonicalizable strings (ASN1_MASK_CANON):
+        #    a. Are converted to UTF-8
+        #    b. Have leading/trailing/multiple ASCII spaces collapsed
+        #    c. Have ASCII A-Z converted to lower case
+        #    Other attribute value types are copied verbatim.
         # 2. The leading SEQUENCE header is removed.
 
         if not self.bits:
@@ -445,19 +501,7 @@ class DistinguishedName:
             for oid, value in bit:
                 bit_buf = bytearray()
                 bit_buf.extend(oid.as_der())
-
-                # Remove leading/trailing/multiple space
-                value = " ".join(value.split())
-                # Lowercase
-                # ...this might have different behaviour to OpenSSL.
-                # Who knows.
-                value = value.lower()
-
-                value_enc = value.encode("utf-8")
-
-                bit_buf.extend(b"\x0c")  # ASN.1 UTF-8 string
-                bit_buf.extend(_encode_len(len(value_enc)))
-                bit_buf.extend(value_enc)
+                bit_buf.extend(value.as_openssl_canon_der())
 
                 bits_buf.extend(b"\x30")
                 bits_buf.extend(_encode_len(len(bit_buf)))
@@ -469,10 +513,11 @@ class DistinguishedName:
         return bytes(output)
 
     @staticmethod
-    def _bit_to_str(bit: tuple[ObjectID, str]) -> str:
+    def _bit_to_str(bit: tuple[ObjectID, AttributeValue]) -> str:
         from . import x509_consts
 
-        oid, s = bit
+        oid, val = bit
+        s = val.as_str()
         if str(oid) in x509_consts.ATTRIBUTES:
             oid = x509_consts.ATTRIBUTES[str(oid)]
             return f"{oid.name}={s}"
@@ -480,7 +525,7 @@ class DistinguishedName:
             return f"{str(oid)}={s}"
 
     @classmethod
-    def _set_to_str(cls, set_bits: list[tuple[ObjectID, str]]) -> str:
+    def _set_to_str(cls, set_bits: list[tuple[ObjectID, AttributeValue]]) -> str:
         assert len(set_bits) > 0
         if len(set_bits) == 1:
             return cls._bit_to_str(set_bits[0])
