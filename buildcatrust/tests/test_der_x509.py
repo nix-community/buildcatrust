@@ -3,8 +3,13 @@
 # SPDX-License-Identifier: MIT
 
 import dataclasses
+import shutil
+import subprocess
+
+import pytest
 
 from buildcatrust import der_x509
+from buildcatrust import types
 
 
 def test_object_id():
@@ -191,3 +196,179 @@ def test_distinguished_name_multiple():
         str(dn)
         == "c=SI,o=state authorities,ou=servers,{l=Ljubljana,cn=vpn.gov.si,jurisdictionOfIncorporationCountryName=SI,serialNumber=1237719713010,businessCategory=Government Entity}"
     )
+
+
+def _tlv(tag: int, payload: bytes) -> bytes:
+    return bytes([tag]) + bytes(der_x509._encode_len(len(payload))) + payload
+
+
+def _make_dn(rdns: list[list[tuple[str, int, bytes]]]) -> bytes:
+    body = b""
+    for rdn in rdns:
+        set_body = b""
+        for oid_str, tag, val in rdn:
+            oid_der = der_x509.ObjectID.from_str(None, oid_str).as_der()
+            set_body += _tlv(0x30, oid_der + _tlv(tag, val))
+        body += _tlv(0x31, set_body)
+    return _tlv(0x30, body)
+
+
+def test_distinguished_name_string_types():
+    test_dn = _make_dn(
+        [
+            [("2.5.4.3", 0x1E, "  Corp   Ümlaut CA  ".encode("utf-16-be"))],
+            [("2.5.4.10", 0x1C, "Universal  Org".encode("utf-32-be"))],
+            [("2.5.4.11", 0x14, "Café Été".encode("latin-1"))],
+            [("2.5.4.17", 0x12, b"  123  456 ")],
+            [("2.5.4.45", 0x03, b"\x00\xab\xcd")],
+        ]
+    )
+    dn, rem = der_x509.DistinguishedName.from_der(test_dn)
+    assert not rem
+    assert (
+        str(dn)
+        == "cn=  Corp   Ümlaut CA  ,o=Universal  Org,ou=Café Été,2.5.4.17=#120b2020313233202034353620,2.5.4.45=#030300abcd"
+    )
+
+    # Canonicalizable string types (BMPString, UniversalString, T61String) are
+    # converted to UTF-8 with ASCII whitespace collapsed and ASCII A-Z lowercased;
+    # non-canonicalizable types (NumericString, BIT STRING) are preserved verbatim.
+    expected_canon = (
+        _tlv(
+            0x31,
+            _tlv(
+                0x30,
+                der_x509.ObjectID.from_str(None, "2.5.4.3").as_der()
+                + _tlv(0x0C, "corp Ümlaut ca".encode("utf-8")),
+            ),
+        )
+        + _tlv(
+            0x31,
+            _tlv(
+                0x30,
+                der_x509.ObjectID.from_str(None, "2.5.4.10").as_der()
+                + _tlv(0x0C, b"universal org"),
+            ),
+        )
+        + _tlv(
+            0x31,
+            _tlv(
+                0x30,
+                der_x509.ObjectID.from_str(None, "2.5.4.11").as_der()
+                + _tlv(0x0C, "café Été".encode("utf-8")),
+            ),
+        )
+        + _tlv(
+            0x31,
+            _tlv(
+                0x30,
+                der_x509.ObjectID.from_str(None, "2.5.4.17").as_der()
+                + _tlv(0x12, b"  123  456 "),
+            ),
+        )
+        + _tlv(
+            0x31,
+            _tlv(
+                0x30,
+                der_x509.ObjectID.from_str(None, "2.5.4.45").as_der()
+                + _tlv(0x03, b"\x00\xab\xcd"),
+            ),
+        )
+    )
+    assert dn.as_openssl_canon_der() == expected_canon
+
+
+def test_distinguished_name_rejects_extra_parts():
+    oid_der = der_x509.ObjectID.from_str(None, "2.5.4.3").as_der()
+    bad_dn = _tlv(
+        0x30,
+        _tlv(0x31, _tlv(0x30, oid_der + _tlv(0x0C, b"CN") + _tlv(0x0C, b"extra"))),
+    )
+    with pytest.raises(AssertionError):
+        der_x509.DistinguishedName.from_der(bad_dn)
+
+
+def _make_dummy_cert(subject_der: bytes) -> bytes:
+    version = _tlv(0xA0, _tlv(0x02, b"\x02"))
+    serial = _tlv(0x02, b"\x01")
+    sig_alg = _tlv(
+        0x30, der_x509.ObjectID.from_str(None, "1.2.840.10045.4.3.2").as_der()
+    )
+    validity = _tlv(0x30, _tlv(0x17, b"200101000000Z") + _tlv(0x17, b"300101000000Z"))
+    spki = _tlv(0x30, sig_alg + _tlv(0x03, b"\x00\x01"))
+    tbs = _tlv(
+        0x30,
+        version + serial + sig_alg + subject_der + validity + subject_der + spki,
+    )
+    return _tlv(0x30, tbs + sig_alg + _tlv(0x03, b"\x00\x01"))
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl CLI not installed")
+@pytest.mark.parametrize(
+    "rdns",
+    [
+        pytest.param([], id="empty"),
+        pytest.param(
+            [[("2.5.4.6", 0x13, b"GB")], [("2.5.4.3", 0x13, b"  Test   CA  ")]],
+            id="printable_whitespace_case",
+        ),
+        pytest.param(
+            [[("2.5.4.3", 0x0C, "  FOO  É  Bar ".encode("utf-8"))]],
+            id="utf8_non_ascii_upper",
+        ),
+        pytest.param(
+            [[("2.5.4.3", 0x1E, "  Corp   Ümlaut 日本語 CA  ".encode("utf-16-be"))]],
+            id="bmp_ascii_and_unicode",
+        ),
+        pytest.param(
+            [[("2.5.4.3", 0x1C, "  Test  ÄÖÜ  ".encode("utf-32-be"))]],
+            id="universal_string",
+        ),
+        pytest.param(
+            [[("2.5.4.3", 0x14, "Café  Été".encode("latin-1"))]],
+            id="t61_latin1",
+        ),
+        pytest.param(
+            [[("1.2.840.113549.1.9.1", 0x16, b"  Admin@Example.COM ")]],
+            id="ia5_string",
+        ),
+        pytest.param(
+            [[("2.5.4.17", 0x12, b"  123  456 ")]],
+            id="numeric_string",
+        ),
+        pytest.param(
+            [[("2.5.4.45", 0x03, b"\x00\xab\xcd")]],
+            id="bit_string",
+        ),
+        pytest.param(
+            [[("2.5.4.16", 0x30, _tlv(0x0C, b"123 Main St"))]],
+            id="sequence_postal_address",
+        ),
+        pytest.param(
+            [
+                [
+                    ("2.5.4.6", 0x13, b"SI"),
+                    ("2.5.4.3", 0x1E, "Corp CA".encode("utf-16-be")),
+                ]
+            ],
+            id="multi_valued_rdn",
+        ),
+    ],
+)
+def test_openssl_subject_hash_matches_openssl_cli(
+    rdns: list[list[tuple[str, int, bytes]]],
+):
+    cert_der = _make_dummy_cert(_make_dn(rdns))
+    parsed, trailing = der_x509.Certificate.from_der(cert_der)
+    assert not trailing
+    cert = types.Certificate.from_x509(cert_der, parsed)
+
+    expected = (
+        subprocess.check_output(
+            ["openssl", "x509", "-inform", "DER", "-noout", "-subject_hash"],
+            input=cert_der,
+        )
+        .decode("ascii")
+        .strip()
+    )
+    assert cert.openssl_subject_hash == expected
